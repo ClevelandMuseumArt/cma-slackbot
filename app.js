@@ -142,6 +142,32 @@ var promptData = {
 // }
 // getAllPrompts();
 
+// The Drupal feed sends an empty field as [""] (an array), not "", and any
+// field can be empty. Turn every field the bot reads into a trimmed string.
+const asPromptText = (value) => {
+  if (Array.isArray(value)) value = value.length > 0 ? value[0] : "";
+  if (value === null || value === undefined) return "";
+  return String(value).trim();
+};
+
+const normalizePrompt = (raw) => {
+  const prompt = Object.assign({}, raw);
+
+  for (const field of ["title", "prompt", "promptArtTitle", "promptArtImageUrl",
+                       "resultPrompt", "resultPromptConclusion", "defaultQueryPattern"]) {
+    prompt[field] = asPromptText(raw[field]);
+  }
+
+  // With no pattern, search for the word itself.
+  if (prompt.defaultQueryPattern === "") prompt.defaultQueryPattern = "__keyword__";
+
+  prompt.choices = (Array.isArray(raw.choices) ? raw.choices : [])
+    .map(choice => ({ text: asPromptText(choice.text), query: asPromptText(choice.query) }))
+    .filter(choice => choice.text !== "");
+
+  return prompt;
+};
+
 const initializePromptData = async () => {
   axios.get(promptsUrl)
     .then((res) => {
@@ -149,8 +175,14 @@ const initializePromptData = async () => {
         prompt: {},
         artworks: {}
       }
-      promptData.prompt = res.data[promptIndex];
-      
+
+      if (!Array.isArray(res.data) || !res.data[promptIndex]) {
+        console.log("!!! no prompt in the feed for today: ", promptsUrl);
+        return;
+      }
+
+      promptData.prompt = normalizePrompt(res.data[promptIndex]);
+
       var query = promptData.prompt.defaultQueryPattern;
       var thisQuery = "";  
     
@@ -289,6 +321,28 @@ const writeExhibitionToAPI = async (slackbotId, data) => {
 
 const getPrompts = () => {
   return promptData.prompt;
+};
+
+// Fill in the prompt's image block, or leave it out when the prompt has no
+// image URL (Slack rejects an image block without one). Returns the blocks to
+// send; the templates are shared, so this filters rather than splicing.
+const withPromptImage = (blocks, blockId, prompts) => {
+  const url = prompts.promptArtImageUrl;
+
+  if (!url) {
+    console.log(`!!! today's prompt has no image URL; leaving out ${blockId}`);
+    return blocks.filter(block => block.block_id !== blockId);
+  }
+
+  const imageBlock = blocks.find(block => block.block_id === blockId);
+
+  if (imageBlock) {
+    imageBlock.image_url = url;
+    // Slack requires alt text on an image block.
+    imageBlock.alt_text = prompts.promptArtTitle || prompts.title || "Artwork";
+  }
+
+  return blocks;
 };
 
 const getArts = (keyword) => {
@@ -469,10 +523,13 @@ async function exhibitionMessage(teamId) {
 
   var imageBlock = headerBlocks.find(x => x.block_id === 'header_image');
 
-  if (imageBlock) {
-    imageBlock.title.text = prompts.title;
-    imageBlock.image_url = prompts.promptArtImageUrl.trim();
-    imageBlock.alt_text = prompts.promptArtTitle;
+  if (imageBlock) imageBlock.title.text = prompts.title || " ";
+
+  headerBlocks = withPromptImage(headerBlocks, 'header_image', prompts);
+
+  // The artwork link is parsed from the image URL, so it goes too when there's none.
+  if (!prompts.promptArtImageUrl) {
+    headerBlocks = headerBlocks.filter(x => x.block_id !== 'cma_button');
   }
 
   var buttonBlock = headerBlocks.find(x => x.block_id === 'cma_button');
@@ -708,12 +765,7 @@ async function promptInvoke(channelId, teamId, userId) {
     
     if (titleBlock) titleBlock.text.text = `Today's Exhibition: *${prompts.title}*`;
     
-    var imageBlock = promptInvokeBlocks.find(x => x.block_id === 'prompt_image');
-    
-    if (imageBlock) {
-      imageBlock.image_url = prompts.promptArtImageUrl.trim();
-      imageBlock.alt_text = prompts.promptArtTitle;      
-    }
+    promptInvokeBlocks = withPromptImage(promptInvokeBlocks, 'prompt_image', prompts);
 
     var promptBlock = promptInvokeBlocks.find(x => x.block_id === 'prompt_prompt');
     
@@ -748,12 +800,7 @@ async function wordSelection(word, userId, botToken, body) {
   
     if (titleBlock) titleBlock.text.text = `Today's Exhibition: *${prompts.title}*`;
     
-    var imageBlock = promptInvokeBlocks.find(x => x.block_id === 'prompt_image');
-    
-    if (imageBlock) {
-      imageBlock.image_url = prompts.promptArtImageUrl.trim();
-      imageBlock.alt_text = prompts.promptArtTitle;      
-    }
+    promptInvokeBlocks = withPromptImage(promptInvokeBlocks, 'prompt_image', prompts);
 
     var promptBlock = promptInvokeBlocks.find(x => x.block_id === 'prompt_prompt');
     
@@ -1076,14 +1123,19 @@ var numChoices = 5;
 for (var i = 0; i < numChoices; i++) {
   var actionId = "choice_button_" + i.toString();
   app.action(actionId, async ({ ack, payload, body, context }) => {
+    // Acknowledge first: Slack allows 3 seconds, and the API call below can be slow.
+    ack();
+
     var userId = body.user.id;
     var teamId = body.team.id;
 
     var user = await stateGetUserData(userId);
-    
-    // Acknowledge the button request
-    ack();
-    
+
+    if (!user) {
+      console.log(`!!! no state for ${userId}, ignoring choice button`);
+      return;
+    }
+
     // TODO: this is how it should *all* work, does userData content exist, not
     // in "awaiting*" flags
     if (!user.keyword) {
@@ -1094,12 +1146,17 @@ for (var i = 0; i < numChoices; i++) {
 
 // Listen for a button invocation with action_id `visit_button`
 app.action("visit_button", async ({ ack, body, context }) => {
-  var userId = body.user.id;
-	
-  var user = await stateGetUserData(userId);
-	
-  // Acknowledge the button request
+  // Acknowledge first: Slack allows 3 seconds, and the API call below can be slow.
   ack();
+
+  var userId = body.user.id;
+
+  var user = await stateGetUserData(userId);
+
+  if (!user) {
+    console.log(`!!! no state for ${userId}, ignoring visit button`);
+    return;
+  }
 
   user.numVisits++;
 	
@@ -1109,12 +1166,17 @@ app.action("visit_button", async ({ ack, body, context }) => {
 
 // Listen for a button invocation with action_id `shuffle_button`
 app.action("shuffle_button", async ({ ack, body, context }) => {
-  var userId = body.user.id;
-  
-  var user = await stateGetUserData(userId);
-    
-  // Acknowledge the button request
+  // Acknowledge first: Slack allows 3 seconds, and the API call below can be slow.
   ack();
+
+  var userId = body.user.id;
+
+  var user = await stateGetUserData(userId);
+
+  if (!user) {
+    console.log(`!!! no state for ${userId}, ignoring shuffle button`);
+    return;
+  }
 
   // disable button if user has answered
   if (
@@ -1202,12 +1264,17 @@ app.action("shuffle_button", async ({ ack, body, context }) => {
 // Listen for a button invocation with action_id `confirm_button`
 // You must set up a Request URL under Interactive Components on your app configuration page
 app.action("confirm_button", async ({ ack, body, context }) => {
-  var userId = body.user.id;
-  
-  var user = await stateGetUserData(userId);
-  
-  // Acknowledge the button request
+  // Acknowledge first: Slack allows 3 seconds, and the API call below can be slow.
   ack();
+
+  var userId = body.user.id;
+
+  var user = await stateGetUserData(userId);
+
+  if (!user) {
+    console.log(`!!! no state for ${userId}, ignoring confirm button`);
+    return;
+  }
 
   // disable button if user has answered
   if (
