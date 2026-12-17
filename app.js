@@ -18,6 +18,13 @@ var confirm_image_template = require("./confirm_image_template.json");
 
 dotenv.config();
 
+// Node 15+ exits on an unhandled promise rejection; Node 12 only warned. Several
+// handlers call async functions without awaiting them, so one failed request
+// would take the bot down for every workspace. Log it and keep running.
+process.on('unhandledRejection', (reason) => {
+  console.error('!!! unhandled promise rejection:', reason);
+});
+
 const RETRY_OPTIONS = {
   retries: 5,
   minTimeout: 10000, // 10 sec 
@@ -737,7 +744,29 @@ async function promptInvoke(channelId, teamId, userId) {
 
 async function wordSelection(word, userId, botToken, body) {
   var prompts = getPrompts();
-  
+
+  // Check for artworks before touching the prompt message: the update below
+  // removes its buttons, and with no results the person would be stuck.
+  const artObjects = getArts(word);
+
+  if (!artObjects || artObjects.length === 0) {
+    console.log(`!!! no artworks for "${word}", asking ${userId} to pick another word`);
+
+    try {
+      await app.client.chat.postEphemeral({
+        token: botToken,
+        channel: body.channel.id,
+        user: userId,
+        text: `Sorry, I couldn't find any artworks for *${word}* today. Please pick another word.`
+      });
+    } catch (ex) {
+      console.log("!! couldn't send the no-artworks notice to ", userId);
+      console.error(ex);
+    }
+
+    return;
+  }
+
   try {
     // the only way to deepcopy in javascript, because you don't want to mess up the
     // blocks for everybody
@@ -777,10 +806,8 @@ async function wordSelection(word, userId, botToken, body) {
 
   const user = await stateGetUserData(userId);
 
-  var wordIntro = `> <https://www.clevelandart.org/art/collection/search?search=${word}|${word}>`;  
-  
-  const artObjects = getArts(word);
-  
+  var wordIntro = `> <https://www.clevelandart.org/art/collection/search?search=${word}|${word}>`;
+
   var targetIndex = getRndInteger(0, artObjects.length - 1);
 
   var featured = artObjects[targetIndex];
@@ -1127,7 +1154,13 @@ app.action("shuffle_button", async ({ ack, body, context }) => {
   var wordIntro = `> <https://www.clevelandart.org/art/collection/search?search=${user.keyword}|${user.keyword}>`;  
 
   const artObjects = await getArts(user.keyword);
-  
+
+  // Results are held in memory and can be missing briefly after a restart.
+  if (!artObjects || artObjects.length === 0) {
+    console.log(`!!! no artworks loaded for "${user.keyword}", ignoring shuffle from ${userId}`);
+    return;
+  }
+
   var targetIndex = (user.artIndex < artObjects.length-1) ? ++user.artIndex : 0;
   
   var featured = artObjects[targetIndex];
