@@ -15,7 +15,7 @@
     "async-retry": "*"
   },
   "engines": {
-    "node": "11.x"
+    "node": "18.x"
   },
   "repository": {
     "url": "https://glitch.com/edit/#!/bolt-app-template"
